@@ -9,6 +9,9 @@
 // bottom-right corner (drag it anywhere); double-click it and everything is pulled in. Pressing Delete
 // while holding the chord (⌃⌥⌫ by default) does the same from anywhere; outside keep mode it just clears.
 //
+// Menu > Color picks one of the preset pen colors, or "Custom Color…" opens the macOS color picker. The
+// pick is applied as you drag in the picker and is remembered the next time the app starts.
+//
 // Menu > "Open at login" adds the app to System Settings > General > Login Items. Install it first
 // (`./build.sh install`) so the login item points at a copy that a rebuild does not delete.
 //
@@ -581,6 +584,59 @@ let palette: [(name: String, color: NSColor)] = [
     ("Pink", NSColor(srgbRed: 1.00, green: 0.18, blue: 0.57, alpha: 1)),
 ]
 
+/// The pen color: one of the palette entries, or a custom color from the macOS color panel. Both the
+/// choice and the custom color are remembered between launches, so a picked color is still there next time.
+struct PenColor {
+    static let custom = -1   // `index` value meaning "the custom color"
+    static let indexKey = "colorIndex", customKey = "customColor"
+    var index = 0
+    var customColor: NSColor?
+
+    var isCustom: Bool { index == PenColor.custom && customColor != nil }
+
+    var color: NSColor {
+        if isCustom, let c = customColor { return c }
+        return palette[palette.indices.contains(index) ? index : 0].color
+    }
+
+    /// Takes a color from the color panel. Stored as sRGB without transparency, which is how the palette
+    /// is defined (ink opacity is the separate strokeOpacity setting). False if it can't be expressed in sRGB.
+    @discardableResult
+    mutating func choose(_ picked: NSColor) -> Bool {
+        guard let rgb = picked.usingColorSpace(.sRGB) else { return false }
+        customColor = rgb.withAlphaComponent(1)
+        index = PenColor.custom
+        return true
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> PenColor {
+        var pen = PenColor()
+        if let c = defaults.array(forKey: customKey) as? [Double], c.count == 3 {
+            func unit(_ v: Double) -> CGFloat { CGFloat(min(1, max(0, v))) }
+            pen.customColor = NSColor(srgbRed: unit(c[0]), green: unit(c[1]), blue: unit(c[2]), alpha: 1)
+        }
+        let saved = defaults.integer(forKey: indexKey)
+        if palette.indices.contains(saved) || (saved == custom && pen.customColor != nil) { pen.index = saved }
+        return pen
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(index, forKey: PenColor.indexKey)
+        if let c = customColor?.usingColorSpace(.sRGB) {
+            defaults.set([Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent)], forKey: PenColor.customKey)
+        }
+    }
+}
+
+/// A small rounded square in `color`, for the menu.
+func swatch(_ color: NSColor) -> NSImage {
+    NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+        color.setFill()
+        NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 3, yRadius: 3).fill()
+        return true
+    }
+}
+
 // MARK: - Login item
 
 /// Launch at login through the system's Login Items list, so it can also be switched off in System Settings.
@@ -617,14 +673,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var loginItem: NSMenuItem?
     var trash: (panel: OverlayPanel, view: TrashView)?
     var trashShown = false
-    var colorIndex = UserDefaults.standard.integer(forKey: "colorIndex")
+    var pen = PenColor.load()
     var keep = UserDefaults.standard.bool(forKey: "keepDrawings")
     var active = false
     var paused = false
     var clearKey: HotKey?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if !palette.indices.contains(colorIndex) { colorIndex = 0 }
         allowCursorInBackground()
         buildPanels()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -645,7 +700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func buildPanels() {
         panels.forEach { $0.panel.close() }
-        panels = NSScreen.screens.map { makePanel(for: $0, color: palette[colorIndex].color) }
+        panels = NSScreen.screens.map { makePanel(for: $0, color: pen.color) }
         panels.forEach { $0.view.setKeep(keep) }
         buildTrash()
     }
@@ -733,9 +788,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let item = NSMenuItem(title: entry.name, action: #selector(pickColor(_:)), keyEquivalent: "")
             item.target = self
             item.tag = i
-            item.state = i == colorIndex ? .on : .off
+            item.state = i == pen.index ? .on : .off
             sub.addItem(item)
         }
+        sub.addItem(.separator())
+        let custom = NSMenuItem(title: "Custom Color…", action: #selector(pickCustomColor), keyEquivalent: "")
+        custom.target = self
+        custom.state = pen.isCustom ? .on : .off
+        if let saved = pen.customColor { custom.image = swatch(saved) }
+        sub.addItem(custom)
         colors.submenu = sub
         menu.addItem(colors)
         let keepItem = NSMenuItem(title: "Keep drawings until trashed", action: #selector(toggleKeep), keyEquivalent: "")
@@ -775,9 +836,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func pickColor(_ sender: NSMenuItem) {
-        colorIndex = sender.tag
-        UserDefaults.standard.set(colorIndex, forKey: "colorIndex")
-        panels.forEach { $0.view.color = palette[colorIndex].color }
+        pen.index = sender.tag
+        applyPen()
+    }
+
+    /// Switches to the custom color (starting from the current color the first time) and opens the macOS
+    /// color panel. Dragging in the panel recolors the pen live, and every change is saved.
+    @objc func pickCustomColor() {
+        if pen.customColor == nil { pen.choose(pen.color) }
+        pen.index = PenColor.custom
+        applyPen()
+        let panel = NSColorPanel.shared
+        panel.showsAlpha = false   // ink opacity is a separate setting
+        panel.isContinuous = true
+        panel.color = pen.color
+        panel.setTarget(self)
+        panel.setAction(#selector(customColorChanged(_:)))
+        NSApp.activate(ignoringOtherApps: true)   // an accessory app's panels stay behind unless it is active
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func customColorChanged(_ sender: NSColorPanel) {
+        guard pen.choose(sender.color) else { return }
+        applyPen()
+    }
+
+    /// Paints with the pen color from now on, remembers it, and refreshes the menu's checkmark and swatch.
+    func applyPen() {
+        pen.save()
+        panels.forEach { $0.view.color = pen.color }
         rebuildMenu()
     }
 
@@ -916,6 +1003,66 @@ func selfTest() -> Never {
     check("overlay gives up at most a point per side", cover.minX - display.minX <= 1 && display.maxX - cover.maxX <= 1
           && cover.minY - display.minY <= 1 && display.maxY - cover.maxY <= 1, "origin \(cover.origin), size \(cover.size)")
 
+    // Pen color: a color picked in the panel is used, saved, and still there after a "relaunch" (a fresh load).
+    func rgb(_ c: NSColor) -> [CGFloat] {
+        guard let s = c.usingColorSpace(.sRGB) else { return [] }
+        return [s.redComponent, s.greenComponent, s.blueComponent]
+    }
+    func sameRGB(_ a: [CGFloat], _ b: [CGFloat]) -> Bool { a.count == 3 && b.count == 3 && zip(a, b).allSatisfy { abs($0 - $1) < 0.002 } }
+    let suiteName = "com.parker.penoverlay.selftest"
+    let scratch = UserDefaults(suiteName: suiteName)!
+    scratch.removePersistentDomain(forName: suiteName)
+    let fresh = PenColor.load(from: scratch)
+    check("pen starts on the first palette color", fresh.index == 0 && !fresh.isCustom && sameRGB(rgb(fresh.color), rgb(palette[0].color)),
+          "index \(fresh.index), custom \(fresh.isCustom)")
+    var chosen = fresh
+    let teal = NSColor(srgbRed: 0.10, green: 0.60, blue: 0.55, alpha: 1)
+    chosen.choose(teal)
+    check("a picked color becomes the pen color", chosen.isCustom && sameRGB(rgb(chosen.color), rgb(teal)), "rgb \(rgb(chosen.color))")
+    chosen.save(to: scratch)
+    let relaunched = PenColor.load(from: scratch)
+    check("the picked color is still there after relaunch", relaunched.isCustom && sameRGB(rgb(relaunched.color), rgb(teal)),
+          "custom \(relaunched.isCustom), rgb \(rgb(relaunched.color))")
+    var switched = relaunched
+    switched.index = 3
+    switched.save(to: scratch)
+    let backToPreset = PenColor.load(from: scratch)
+    check("choosing a palette color keeps the saved custom color",
+          backToPreset.index == 3 && !backToPreset.isCustom && sameRGB(rgb(backToPreset.color), rgb(palette[3].color))
+          && sameRGB(rgb(backToPreset.customColor ?? .clear), rgb(teal)), "index \(backToPreset.index)")
+    let p3 = NSColor(displayP3Red: 0.20, green: 0.50, blue: 0.90, alpha: 0.4)
+    var fromP3 = PenColor()
+    fromP3.choose(p3)
+    fromP3.save(to: scratch)
+    let p3Loaded = PenColor.load(from: scratch)
+    check("a wide-gamut pick is kept as the same color, fully opaque",
+          sameRGB(rgb(p3Loaded.color), rgb(p3)) && p3Loaded.color.alphaComponent == 1, "rgb \(rgb(p3Loaded.color)) vs \(rgb(p3))")
+    scratch.set(PenColor.custom, forKey: PenColor.indexKey)
+    scratch.removeObject(forKey: PenColor.customKey)
+    let orphan = PenColor.load(from: scratch)
+    check("custom choice without a saved color falls back to the palette", orphan.index == 0 && !orphan.isCustom, "index \(orphan.index)")
+    scratch.set(99, forKey: PenColor.indexKey)
+    scratch.set([2.0, -1.0, 0.5], forKey: PenColor.customKey)
+    let wild = PenColor.load(from: scratch)
+    check("a bad saved index falls back and saved components are clamped", wild.index == 0 && sameRGB(rgb(wild.customColor ?? .clear), [1, 0, 0.5]),
+          "index \(wild.index), rgb \(rgb(wild.customColor ?? .clear))")
+    // Drawn into a plain sRGB bitmap (a TIFF round trip re-tags the pixels in the display's space).
+    let side = 12
+    if let bitmap = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+       let data = bitmap.data?.assumingMemoryBound(to: UInt8.self) {
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: false)
+        swatch(teal).draw(in: NSRect(x: 0, y: 0, width: side, height: side))
+        NSGraphicsContext.restoreGraphicsState()
+        func pixel(_ x: Int, _ y: Int) -> [CGFloat] { (0..<4).map { CGFloat(data[y * bitmap.bytesPerRow + x * 4 + $0]) / 255 } }
+        let middle = pixel(side / 2, side / 2), edge = pixel(0, 0)
+        check("menu swatch is filled with the color and rounded at the corners",
+              middle[3] == 1 && zip(middle.prefix(3), rgb(teal)).allSatisfy { abs($0 - $1) < 0.01 } && edge[3] == 0, "middle \(middle), corner \(edge)")
+    } else {
+        check("menu swatch is filled with the color and rounded at the corners", false, "could not make a bitmap")
+    }
+
     // Emptying the trash: the ink moves toward the can, then is gone.
     let pulled = inkedView()
     let blank = OverlayView(frame: pulled.frame, color: .red)
@@ -985,6 +1132,7 @@ func selfTest() -> Never {
     check("a single click does nothing", emptied == 0, "emptied \(emptied) times")
     click(2)
     check("a double-click empties the can", emptied == 1, "emptied \(emptied) times")
+    scratch.removePersistentDomain(forName: suiteName)
     exit(failures == 0 ? 0 : 1)
 }
 
